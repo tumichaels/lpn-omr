@@ -25,6 +25,7 @@ use lpn_omr::metrics::{
 };
 use lpn_omr::parallel::{self, ExecutionMode};
 use lpn_omr::params::PRESET_NAMES;
+use lpn_omr::report::{self, Json};
 use lpn_omr::walk::batched::DEFAULT_BATCH_SIZE;
 use lpn_omr::walk::parallel_batched::DEFAULT_CHUNK_SIZE;
 use lpn_omr::{AffineFunction, BatchedWalkBackend, NaiveWalkBackend, Params, WalkBackend, WalkStats};
@@ -155,6 +156,10 @@ struct Cli {
     /// Steps per claimed chunk in level2.
     #[arg(long, default_value_t = DEFAULT_CHUNK_SIZE)]
     chunk_size: u64,
+    /// Write a run directory: run.json (inputs), results.csv, report.md and
+    /// tables.txt. Must not exist yet, or be empty.
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
     /// Write aggregate rows to this CSV file.
     #[arg(long)]
     csv: Option<PathBuf>,
@@ -271,6 +276,164 @@ fn with_mode(kind: ModeKind, threads: usize, chunk_size: u64, f: impl FnOnce(&Ex
     };
     f(&exec);
     drop(pool);
+}
+
+/// The command line as typed (shell-quoted where needed).
+fn command_line() -> String {
+    std::env::args()
+        .map(|a| {
+            if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_=.,/:".contains(c)) {
+                a
+            } else {
+                format!("'{}'", a.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `run.json` contents and the `(setting, value)` rows of `report.md`.
+fn run_info(
+    cli: &Cli,
+    configs: &[Params],
+    workload: &Workload,
+    modes: &[(ModeKind, usize)],
+    started: u64,
+) -> (Json, Vec<(String, String)>) {
+    let enum_name = |v: &dyn std::fmt::Debug| format!("{v:?}").to_lowercase();
+    let list = |v: &[String]| if v.is_empty() { "-".to_string() } else { v.join(",") };
+    let strs = |v: &[u64]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mode_name = |k: ModeKind| enum_name(&k);
+    let threads: Vec<usize> = {
+        let mut v: Vec<usize> = Vec::new();
+        for &(_, n) in modes {
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+        v
+    };
+    let preset = match (&cli.preset, cli.workload, configs.len()) {
+        (_, WorkloadChoice::Manual, _) => None,
+        (Some(p), _, _) => Some(p.clone()),
+        (None, _, _) if cli.lambda.is_empty() && cli.c.is_empty() && cli.q.is_empty() && cli.tau.is_empty() && cli.t.is_empty() => {
+            Some("smoke".into())
+        }
+        _ => None,
+    };
+    let settings: Vec<(&str, String)> = vec![
+        ("preset", preset.clone().unwrap_or_else(|| "-".into())),
+        ("sweep lambda", list(&strs(&cli.lambda))),
+        ("sweep c", list(&cli.c.iter().map(|x| x.to_string()).collect::<Vec<_>>())),
+        ("sweep q", list(&strs(&cli.q))),
+        ("sweep tau", list(&cli.tau.iter().map(|x| x.to_string()).collect::<Vec<_>>())),
+        ("sweep t", list(&cli.t.iter().map(|x| x.to_string()).collect::<Vec<_>>())),
+        ("workload", workload.name().into()),
+        ("backend", enum_name(&cli.backend)),
+        ("batch_size", cli.batch_size.to_string()),
+        ("trials", cli.trials.to_string()),
+        ("seed", cli.seed.to_string()),
+        ("parallel", enum_name(&cli.parallel)),
+        ("threads", threads.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")),
+        ("chunk_size", cli.chunk_size.to_string()),
+        ("walk_stats", cli.walk_stats.to_string()),
+        ("allow_slow_naive", cli.allow_slow_naive.to_string()),
+        ("csv", cli.csv.as_ref().map_or("-".into(), |p| p.display().to_string())),
+    ];
+    let (commit, dirty) = report::git_state();
+    let build = if cfg!(debug_assertions) { "debug" } else { "release" };
+    let host_threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let manual = match workload {
+        Workload::Random => Json::Null,
+        Workload::Manual { functions, inputs } => Json::obj(vec![
+            (
+                "functions",
+                Json::Arr(
+                    functions
+                        .iter()
+                        .map(|f| Json::obj(vec![("c0", Json::num(f.c0)), ("coeffs", Json::Arr(f.coeffs.iter().map(Json::num).collect()))]))
+                        .collect(),
+                ),
+            ),
+            ("inputs", Json::Arr(inputs.iter().map(|x| Json::Arr(x.iter().map(Json::num).collect())).collect())),
+        ]),
+    };
+    let nums = |v: &[u64]| Json::Arr(v.iter().map(Json::num).collect());
+    let json = Json::obj(vec![
+        ("tool", Json::str("lpn-omr bench")),
+        ("crate_version", Json::str(env!("CARGO_PKG_VERSION"))),
+        ("created_utc", Json::str(report::iso8601_utc(started))),
+        ("unix_time", Json::num(started)),
+        ("command_line", Json::Arr(std::env::args().map(Json::str).collect())),
+        (
+            "settings",
+            Json::obj(vec![
+                ("preset", Json::opt(preset, Json::str)),
+                ("sweep_lambda", nums(&cli.lambda)),
+                ("sweep_c", Json::Arr(cli.c.iter().map(Json::num).collect())),
+                ("sweep_q", nums(&cli.q)),
+                ("sweep_tau", Json::Arr(cli.tau.iter().map(Json::num).collect())),
+                ("sweep_t", Json::Arr(cli.t.iter().map(Json::num).collect())),
+                ("workload", Json::str(workload.name())),
+                ("backend", Json::str(enum_name(&cli.backend))),
+                ("batch_size", Json::num(cli.batch_size)),
+                ("trials", Json::num(cli.trials)),
+                ("seed", Json::num(cli.seed)),
+                ("parallel", Json::str(enum_name(&cli.parallel))),
+                ("threads", Json::Arr(threads.iter().map(Json::num).collect())),
+                ("chunk_size", Json::num(cli.chunk_size)),
+                ("walk_stats", Json::Bool(cli.walk_stats)),
+                ("allow_slow_naive", Json::Bool(cli.allow_slow_naive)),
+                ("csv", Json::opt(cli.csv.as_ref(), |p| Json::str(p.display().to_string()))),
+            ]),
+        ),
+        (
+            "mode_plan",
+            Json::Arr(
+                modes
+                    .iter()
+                    .map(|&(k, n)| {
+                        Json::obj(vec![
+                            ("mode", Json::str(mode_name(k))),
+                            ("threads", Json::num(n)),
+                            ("chunk_size", if k == ModeKind::Level2 { Json::num(cli.chunk_size) } else { Json::Null }),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("params", Json::Arr(configs.iter().map(report::params_json).collect())),
+        ("manual_workload", manual),
+        (
+            "build",
+            Json::obj(vec![
+                ("profile", Json::str(build)),
+                ("git_commit", Json::opt(commit.clone(), Json::str)),
+                ("git_dirty", Json::opt(dirty, Json::Bool)),
+            ]),
+        ),
+        (
+            "host",
+            Json::obj(vec![
+                ("os", Json::str(std::env::consts::OS)),
+                ("arch", Json::str(std::env::consts::ARCH)),
+                ("available_parallelism", Json::num(host_threads)),
+            ]),
+        ),
+        ("files", Json::Arr(report::RUN_FILES.iter().map(|f| Json::str(*f)).collect())),
+    ]);
+    let mut rows: Vec<(String, String)> = settings.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    rows.push(("build".into(), build.into()));
+    rows.push((
+        "git".into(),
+        match (commit, dirty) {
+            (Some(c), Some(true)) => format!("{} (uncommitted changes)", &c[..c.len().min(12)]),
+            (Some(c), _) => c[..c.len().min(12)].to_string(),
+            _ => "-".into(),
+        },
+    ));
+    rows.push(("host".into(), format!("{} / {} / {host_threads} logical cores", std::env::consts::OS, std::env::consts::ARCH)));
+    (json, rows)
 }
 
 fn trial_seed(master: u64, cfg_idx: usize, trial: usize) -> u64 {
@@ -472,6 +635,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let modes = mode_plan(&cli);
+    // Refuse a non-empty --out-dir before spending time on the benchmark.
+    if let Some(dir) = &cli.out_dir {
+        let non_empty = dir.is_file() || std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some());
+        if non_empty {
+            eprintln!("error: --out-dir {} already exists and is not empty", dir.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    let started = report::unix_now();
 
     let (configs, workload) = match build_configs(&cli) {
         Ok(c) => c,
@@ -523,22 +695,20 @@ fn main() -> ExitCode {
     }
     metrics::compute_speedups(&mut results);
 
-    println!("\nTable 1 — Runtime breakdown (mean, median below; eval/dec over completed trials only)");
-    println!("{}", metrics::runtime_table(&results));
-    println!("\nTable 2 — Size & memory (ek = 32 B PRF seed only: g is the fixed Ristretto basepoint, B and T derive from Params)");
-    println!("{}", metrics::size_table(&results));
-    println!("\nThroughput — output Z_q elements (t slots per ciphertext) per second, from mean Eval/Dec times");
-    println!("{}", metrics::throughput_table(&results));
+    let mut sections: Vec<(String, comfy_table::Table)> = vec![
+        ("Table 1 — Runtime breakdown (mean, median below; eval/dec over completed trials only)".into(), metrics::runtime_table(&results)),
+        ("Table 2 — Size & memory (ek = 32 B PRF seed only: g is the fixed Ristretto basepoint, B and T derive from Params)".into(), metrics::size_table(&results)),
+        ("Throughput — output Z_q elements (t slots per ciphertext) per second, from mean Eval/Dec times".into(), metrics::throughput_table(&results)),
+    ];
     if modes.iter().any(|(k, _)| *k != ModeKind::None) {
-        println!("\nScaling — mean Eval / Dec vs the 1-thread baseline of each (params, backend)");
-        println!("{}", metrics::scaling_table(&results));
+        sections.push(("Scaling — mean Eval / Dec vs the 1-thread baseline of each (params, backend)".into(), metrics::scaling_table(&results)));
     }
     if cli.walk_stats {
-        println!("\nTable 3 — Walk statistics (completed trials; pads over Shrink + Unshrink walks)");
-        println!("{}", metrics::walk_table(&results));
+        sections.push(("Table 3 — Walk statistics (completed trials; pads over Shrink + Unshrink walks)".into(), metrics::walk_table(&results)));
     }
 
     // Naive vs batched speedups when both ran on the same configuration.
+    let mut notes = Vec::new();
     for p in &configs {
         let find = |name: &str| results.iter().find(|r| r.params == *p && r.backend == name && r.parallel_mode == "none");
         if let (Some(n), Some(b)) = (find("naive"), find("batched")) {
@@ -546,14 +716,15 @@ fn main() -> ExitCode {
                 (Some(a), Some(b)) if b.mean > 0.0 => format!("{:.2}x", a.mean / b.mean),
                 _ => "n/a".into(),
             };
-            println!(
+            notes.push(format!(
                 "Speedup batched vs naive [{}]: Eval {}  Dec {}",
                 p.label(),
                 ratio(n.runtime.eval_total_ms, b.runtime.eval_total_ms),
                 ratio(n.runtime.dec_ms, b.runtime.dec_ms)
-            );
+            ));
         }
     }
+    print!("{}", report::tables_text(&sections, &notes));
 
     if let Some(path) = &cli.csv {
         if let Err(e) = metrics::write_csv(path, &results) {
@@ -561,6 +732,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         eprintln!("wrote {} row(s) to {}", results.len(), path.display());
+    }
+    if let Some(dir) = &cli.out_dir {
+        let (run_info, settings) = run_info(&cli, &configs, &workload, &modes, started);
+        let rep = report::RunReport {
+            run_info,
+            command_line: command_line(),
+            created_utc: report::iso8601_utc(started),
+            settings,
+            configs: &configs,
+            results: &results,
+            sections: &sections,
+            notes: &notes,
+        };
+        if let Err(e) = rep.write(dir) {
+            eprintln!("error: writing run directory {}: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        eprintln!("wrote run directory {} ({})", dir.display(), report::RUN_FILES.join(", "));
     }
     ExitCode::SUCCESS
 }

@@ -9,6 +9,7 @@
 //! * [`lhe`] — `keygen` / `encrypt` / `eval` (+ `Shrink`) / `decrypt` (+ `Unshrink`).
 //! * [`parallel`] — `ExecutionMode` (`None` / `Level1` / `Level2`) and Rayon-parallel Eval / Dec.
 //! * [`metrics`] — timing aggregation, size reports, tables and CSV.
+//! * [`report`] — `--out-dir` run directories (run.json, results.csv, report.md, tables.txt).
 //! * [`alloc_stats`] — resettable peak-heap `CountingAllocator`.
 
 pub mod affine;
@@ -18,6 +19,7 @@ pub mod metrics;
 pub mod parallel;
 pub mod params;
 pub mod prf;
+pub mod report;
 pub mod walk;
 
 pub use affine::AffineFunction;

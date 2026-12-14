@@ -130,6 +130,22 @@ only the PRF seed is counted, because `g` is the fixed Ristretto basepoint and
 `PEAK = CURRENT` and records the baseline, so `peak_heap_delta_bytes` covers that
 block only.
 
+### Run directories (`--out-dir`)
+
+`--out-dir runs/mt_small` writes a self-contained record of one invocation. The directory must not
+exist yet, or must be empty, and this is checked before the benchmark starts.
+
+| file | contents |
+|---|---|
+| `run.json` | the inputs: exact command line, resolved settings (preset / sweep lists, backend, batch size, trials, seed, parallel mode, threads, chunk size, ...), every parameter set with derived `B`, `T`, `lambda*T`, `max_dec_steps`, the `(mode, threads)` run plan, the manual workload if used, and build / git commit / host info |
+| `results.csv` | same rows and columns as `--csv` |
+| `report.md` | run settings, parameter sets and every console table as Markdown |
+| `tables.txt` | the console tables, verbatim |
+
+```sh
+cargo run --release -- --preset small --parallel all --threads 1,4 --trials 2 --out-dir runs/mt_small
+```
+
 ## Verification suite (`tests/correctness.rs`)
 
 1. **White-box invariants:** fresh-ciphertext layout, Eqs. (16)–(17) for `h_0`,
