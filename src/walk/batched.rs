@@ -102,6 +102,10 @@ impl WalkBackend for BatchedWalkBackend {
         result
     }
 
+    fn batch_size_hint(&self) -> Option<usize> {
+        Some(self.batch_size)
+    }
+
     fn name(&self) -> &'static str {
         "batched"
     }

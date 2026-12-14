@@ -10,9 +10,12 @@ use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::{Identity, VartimeMultiscalarMul};
-use rand::{CryptoRng, RngCore};
+use rand::{CryptoRng, RngCore, SeedableRng};
+use rand_chacha::ChaCha20Rng;
+use rayon::prelude::*;
 
 use crate::affine::AffineFunction;
+use crate::parallel::ExecutionMode;
 use crate::params::{Params, bits_per_rank};
 use crate::prf::Blake3Prf;
 use crate::prf::PrfOracle;
@@ -282,6 +285,30 @@ pub fn encrypt<R: RngCore + CryptoRng>(sk: &SecretKey, mu: &[u64], rng: &mut R) 
     enc_with_randomness(sk, mu, &r)
 }
 
+/// Deterministic per-ciphertext RNG seed: `BLAKE3_keyed(master_seed, k_le64)`.
+pub fn enc_batch_seed(master_seed: &[u8; 32], k: usize) -> [u8; 32] {
+    *blake3::keyed_hash(master_seed, &(k as u64).to_le_bytes()).as_bytes()
+}
+
+/// Batch `LHE.Enc` of `tau` inputs. Ciphertext `k` uses its own
+/// `ChaCha20Rng` seeded by [`enc_batch_seed`]`(master_seed, k)`, so every
+/// [`ExecutionMode`] produces byte-for-byte identical ciphertexts.
+pub fn enc_batch(
+    sk: &SecretKey,
+    inputs: &[Vec<u64>],
+    master_seed: [u8; 32],
+    exec: &ExecutionMode<'_>,
+) -> Vec<FreshCiphertext> {
+    let enc_k = |k: usize| {
+        let mut ct_rng = ChaCha20Rng::from_seed(enc_batch_seed(&master_seed, k));
+        encrypt(sk, &inputs[k], &mut ct_rng)
+    };
+    match exec.pool() {
+        None => (0..inputs.len()).map(enc_k).collect(),
+        Some(pool) => pool.install(|| (0..inputs.len()).into_par_iter().map(enc_k).collect()),
+    }
+}
+
 /// `LHE.Enc` with explicit randomizers `r_0..r_{t-1}` (white-box test hook).
 ///
 /// * column 0: `[r_j] g`
@@ -320,7 +347,7 @@ pub struct EvalPoints {
     pub h: Vec<RistrettoPoint>,
 }
 
-fn validate_eval_inputs(p: &Params, functions: &[AffineFunction], cts: &[FreshCiphertext]) {
+pub(crate) fn validate_eval_inputs(p: &Params, functions: &[AffineFunction], cts: &[FreshCiphertext]) {
     assert_eq!(functions.len(), p.t, "need exactly t = {} functions", p.t);
     assert_eq!(cts.len(), p.tau, "need exactly tau = {} ciphertexts", p.tau);
     for (j, f) in functions.iter().enumerate() {
@@ -336,6 +363,35 @@ fn validate_eval_inputs(p: &Params, functions: &[AffineFunction], cts: &[FreshCi
     }
 }
 
+/// Column `l` of `Eval` Phase 1: `h_l = MSM_{k,j}(c_{j,k}, ct_k[j][l])`, plus
+/// `[c_{l-1,0}] g` for `l >= 1`. Inputs must already be validated.
+pub(crate) fn lincomb_column(functions: &[AffineFunction], cts: &[FreshCiphertext], l: usize) -> RistrettoPoint {
+    let n = cts.len() * functions.len();
+    let mut scalars = Vec::with_capacity(n);
+    let mut points = Vec::with_capacity(n);
+    for (k, ct) in cts.iter().enumerate() {
+        for (j, f) in functions.iter().enumerate() {
+            let c = f.coeffs[k];
+            if c != 0 {
+                scalars.push(Scalar::from(c));
+                points.push(ct[j][l]);
+            }
+        }
+    }
+    let mut h = if scalars.is_empty() {
+        RistrettoPoint::identity()
+    } else {
+        RistrettoPoint::vartime_multiscalar_mul(&scalars, &points)
+    };
+    if l >= 1 {
+        let c0 = functions[l - 1].c0;
+        if c0 != 0 {
+            h += RistrettoPoint::mul_base(&Scalar::from(c0));
+        }
+    }
+    h
+}
+
 /// `Eval` Phase 1 — homomorphic linear combination.
 ///
 /// `h_l = sum_{k, j} c_{j,k} * ct_k[j][l]` (MSM per column), then
@@ -344,34 +400,8 @@ pub fn eval_lincomb(ek: &EvalKey, functions: &[AffineFunction], cts: &[FreshCiph
     let p = &ek.params;
     validate_eval_inputs(p, functions, cts);
     let t = p.t;
-    // Column loop: independent outputs (Rayon seam).
-    let cols: Vec<RistrettoPoint> = (0..=t)
-        .map(|l| {
-            let mut scalars = Vec::with_capacity(p.tau * t);
-            let mut points = Vec::with_capacity(p.tau * t);
-            for (k, ct) in cts.iter().enumerate() {
-                for (j, f) in functions.iter().enumerate() {
-                    let c = f.coeffs[k];
-                    if c != 0 {
-                        scalars.push(Scalar::from(c));
-                        points.push(ct[j][l]);
-                    }
-                }
-            }
-            let mut h = if scalars.is_empty() {
-                RistrettoPoint::identity()
-            } else {
-                RistrettoPoint::vartime_multiscalar_mul(&scalars, &points)
-            };
-            if l >= 1 {
-                let c0 = functions[l - 1].c0;
-                if c0 != 0 {
-                    h += RistrettoPoint::mul_base(&Scalar::from(c0));
-                }
-            }
-            h
-        })
-        .collect();
+    // Column loop: independent outputs (parallelised in `crate::parallel`).
+    let cols: Vec<RistrettoPoint> = (0..=t).map(|l| lincomb_column(functions, cts, l)).collect();
     EvalPoints {
         h0: cols[0],
         h: cols[1..].to_vec(),
@@ -379,7 +409,7 @@ pub fn eval_lincomb(ek: &EvalKey, functions: &[AffineFunction], cts: &[FreshCiph
 }
 
 /// `[mu] g` for `mu in 0..q`.
-fn mu_points(q: u64) -> Vec<RistrettoPoint> {
+pub(crate) fn mu_points(q: u64) -> Vec<RistrettoPoint> {
     let g = RISTRETTO_BASEPOINT_POINT;
     let mut out = Vec::with_capacity(q as usize);
     let mut acc = RistrettoPoint::identity();

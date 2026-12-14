@@ -7,6 +7,7 @@ use crate::prf::PrfOracle;
 
 pub mod batched;
 pub mod naive;
+pub mod parallel_batched;
 
 pub use batched::BatchedWalkBackend;
 pub use naive::NaiveWalkBackend;
@@ -64,6 +65,13 @@ pub trait WalkBackend: Send + Sync {
         max_b: u64,
         stats: Option<&mut WalkStats>,
     ) -> Option<u64>;
+
+    /// Batch size for the chunked `Level2` walk
+    /// ([`parallel_batched::parallel_batched_find_first_hit`]); `None` for
+    /// backends that do not batch compressions.
+    fn batch_size_hint(&self) -> Option<usize> {
+        None
+    }
 
     /// Short name for reports.
     fn name(&self) -> &'static str;

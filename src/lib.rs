@@ -7,6 +7,7 @@
 //! * [`affine`] — manual affine-function builders.
 //! * [`walk`] — `WalkBackend` trait with naive and batched backends.
 //! * [`lhe`] — `keygen` / `encrypt` / `eval` (+ `Shrink`) / `decrypt` (+ `Unshrink`).
+//! * [`parallel`] — `ExecutionMode` (`None` / `Level1` / `Level2`) and Rayon-parallel Eval / Dec.
 //! * [`metrics`] — timing aggregation, size reports, tables and CSV.
 //! * [`alloc_stats`] — resettable peak-heap `CountingAllocator`.
 
@@ -14,6 +15,7 @@ pub mod affine;
 pub mod alloc_stats;
 pub mod lhe;
 pub mod metrics;
+pub mod parallel;
 pub mod params;
 pub mod prf;
 pub mod walk;
@@ -23,6 +25,7 @@ pub use lhe::{
     AbortReason, CompressedCiphertext, DecError, EvalKey, EvalPoints, FreshCiphertext, SecretKey,
     SerError, decrypt, encrypt, eval, keygen,
 };
+pub use parallel::ExecutionMode;
 pub use params::{ParamError, Params};
 pub use prf::{Blake3Prf, PrfOracle};
 pub use walk::{BatchedWalkBackend, NaiveWalkBackend, WalkBackend, WalkStats};

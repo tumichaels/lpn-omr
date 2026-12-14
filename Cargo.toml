@@ -12,6 +12,5 @@ rand_chacha = "0.3"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 comfy-table = "7"
+rayon = "1"
 
-[net]
-offline = true
