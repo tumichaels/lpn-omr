@@ -106,16 +106,19 @@ flags need to be kept in sync. Every trial asserts that
 
 * **stderr:** live per-config / per-trial progress (and abort events).
 * **stdout:** Table 1 (runtime breakdown, mean with median below), Table 2
-  (sizes and peak heap), Table 3 (walk stats, only with `--walk-stats`), and
+  (sizes and peak heap), a throughput table (output elements/s for Eval, Dec and
+  Eval+Dec, plus PRF steps/s with `--walk-stats`), Table 3 (walk stats, only with `--walk-stats`), and
   naive-vs-batched speedups when both ran.
 * **CSV columns:**
   * parameters: `lambda, c, q, tau, t, B, T, lambda_T, max_dec_steps, workload, backend, batch_size`
   * trial counts: `trials, completed_trials, aborts`
   * runtimes in ms: `{gen, enc_total, enc_per_ct, eval_lincomb, eval_shrink_e1, eval_shrink_walk, eval_total, dec}_ms_{mean,median}`.
     `eval_*` and `dec` only count completed (non-bot) trials.
+  * throughput: `eval_elts_per_s, dec_elts_per_s, eval_dec_elts_per_s`. An *element* is one
+    output Z_q slot, so the rate is `t / mean time` over completed trials.
   * sizes: `sk_bytes, ek_bytes, fresh_ct_theoretical_bytes, fresh_ct_theoretical_total_bytes, fresh_ct_in_memory_bytes, compressed_ct_theoretical_bits, compressed_ct_theoretical_bytes, compressed_ct_serialized_bytes, output_plaintext_bits, output_ciphertext_rate`
   * memory: `peak_heap_bytes, peak_heap_delta_bytes`
-  * walk stats: `walk_total_prf_evals, walk_prf_evals_per_trial, walk_mean_pad, walk_max_pad, walk_mean_pad_over_t, walk_ns_per_step, aborts_e1, aborts_e2, aborts_e3, walk_stats_enabled`.
+  * walk stats: `walk_total_prf_evals, walk_prf_evals_per_trial, walk_mean_pad, walk_max_pad, walk_mean_pad_over_t, walk_ns_per_step, walk_steps_per_s, aborts_e1, aborts_e2, aborts_e3, walk_stats_enabled`.
     These are left empty when `--walk-stats` is off.
 
 **Key sizes:** `sk_bytes = 32 + 32 t` (PRF seed plus `t` scalars). `ek_bytes = 32`:

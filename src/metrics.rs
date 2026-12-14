@@ -162,6 +162,13 @@ pub struct WalkStatsReport {
     pub aborts_e3: usize,
 }
 
+impl WalkStatsReport {
+    /// PRF steps per second (`1e9 / ns_per_step`).
+    pub fn steps_per_s(&self) -> f64 {
+        if self.ns_per_step > 0.0 { 1e9 / self.ns_per_step } else { 0.0 }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-configuration result
 // ---------------------------------------------------------------------------
@@ -182,7 +189,41 @@ pub struct ConfigResult {
     pub walk: Option<WalkStatsReport>,
 }
 
+/// Output-element throughput: `t` Z_q plaintext slots per Eval / Dec,
+/// divided by the mean time over completed trials.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Throughput {
+    /// `t / mean(eval_total)` — slots evaluated + compressed per second.
+    pub eval_elts_per_s: Option<f64>,
+    /// `t / mean(dec)` — slots decrypted per second.
+    pub dec_elts_per_s: Option<f64>,
+    /// `t / (mean(eval_total) + mean(dec))` — end-to-end slots per second.
+    pub eval_dec_elts_per_s: Option<f64>,
+}
+
+impl Throughput {
+    pub fn compute(t: usize, rt: &RuntimeReport) -> Self {
+        let rate = |ms: f64| (ms > 0.0).then(|| t as f64 / (ms / 1e3));
+        let eval = rt.eval_total_ms.map(|m| m.mean);
+        let dec = rt.dec_ms.map(|m| m.mean);
+        Throughput {
+            eval_elts_per_s: eval.and_then(rate),
+            dec_elts_per_s: dec.and_then(rate),
+            eval_dec_elts_per_s: eval.zip(dec).and_then(|(e, d)| rate(e + d)),
+        }
+    }
+}
+
+/// Per-trial throughput `t / seconds`.
+pub fn elts_per_s(t: usize, ms: f64) -> f64 {
+    t as f64 / (ms / 1e3)
+}
+
 impl ConfigResult {
+    pub fn throughput(&self) -> Throughput {
+        Throughput::compute(self.params.t, &self.runtime)
+    }
+
     pub fn backend_label(&self) -> String {
         match self.batch_size {
             Some(bs) => format!("{}({bs})", self.backend),
@@ -211,6 +252,21 @@ fn fmt_mm(m: Option<MeanMedian>) -> String {
         Some(m) => format!("{}\n(med {})", fmt_ms(m.mean), fmt_ms(m.median)),
         None => "—".into(),
     }
+}
+
+/// Human-friendly rate, e.g. `1.27 elts/s`, `3.45 k/s`.
+pub fn fmt_rate(x: f64, unit: &str) -> String {
+    if x >= 1e6 {
+        format!("{:.2} M{unit}/s", x / 1e6)
+    } else if x >= 1e3 {
+        format!("{:.2} k{unit}/s", x / 1e3)
+    } else {
+        format!("{x:.3} {unit}/s")
+    }
+}
+
+fn fmt_opt_rate(x: Option<f64>, unit: &str) -> String {
+    x.map(|v| fmt_rate(v, unit)).unwrap_or_else(|| "—".into())
 }
 
 /// Human-friendly byte count.
@@ -300,11 +356,32 @@ pub fn size_table(results: &[ConfigResult]) -> Table {
     t
 }
 
+/// Throughput summary: output Z_q elements per second (and PRF steps/s with `--walk-stats`).
+pub fn throughput_table(results: &[ConfigResult]) -> Table {
+    let mut t = new_table(vec![
+        "params", "backend", "elts (t)", "Eval elts/s", "Dec elts/s", "Eval+Dec elts/s", "PRF steps/s",
+    ]);
+    for r in results {
+        let tp = r.throughput();
+        t.add_row(vec![
+            r.params.label(),
+            r.backend_label(),
+            r.params.t.to_string(),
+            fmt_opt_rate(tp.eval_elts_per_s, "elts"),
+            fmt_opt_rate(tp.dec_elts_per_s, "elts"),
+            fmt_opt_rate(tp.eval_dec_elts_per_s, "elts"),
+            fmt_opt_rate(r.walk.as_ref().map(|w| w.steps_per_s()), "steps"),
+        ]);
+    }
+    right_align(&mut t, 2);
+    t
+}
+
 /// Table 3 — walk statistics (only with `--walk-stats`).
 pub fn walk_table(results: &[ConfigResult]) -> Table {
     let mut t = new_table(vec![
         "params", "backend", "PRF evals", "evals/trial", "mean pad", "max pad", "T",
-        "mean pad / T", "ns/step", "E1", "E2", "E3",
+        "mean pad / T", "ns/step", "steps/s", "E1", "E2", "E3",
     ]);
     for r in results {
         if let Some(w) = &r.walk {
@@ -318,6 +395,7 @@ pub fn walk_table(results: &[ConfigResult]) -> Table {
                 w.t_param.to_string(),
                 format!("{:.3}", w.mean_pad_over_t),
                 format!("{:.1}", w.ns_per_step),
+                fmt_rate(w.steps_per_s(), "steps"),
                 w.aborts_e1.to_string(),
                 w.aborts_e2.to_string(),
                 w.aborts_e3.to_string(),
@@ -343,13 +421,14 @@ const RUNTIME_COLS: [&str; 8] = [
     "dec_ms",
 ];
 
-const WALK_COLS: [&str; 10] = [
+const WALK_COLS: [&str; 11] = [
     "walk_total_prf_evals",
     "walk_prf_evals_per_trial",
     "walk_mean_pad",
     "walk_max_pad",
     "walk_mean_pad_over_t",
     "walk_ns_per_step",
+    "walk_steps_per_s",
     "aborts_e1",
     "aborts_e2",
     "aborts_e3",
@@ -369,6 +448,11 @@ pub fn csv_header() -> Vec<String> {
         h.push(format!("{c}_mean"));
         h.push(format!("{c}_median"));
     }
+    h.extend(
+        ["eval_elts_per_s", "dec_elts_per_s", "eval_dec_elts_per_s"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
     h.extend(
         [
             "sk_bytes",
@@ -423,6 +507,9 @@ pub fn csv_record(r: &ConfigResult) -> Vec<String> {
             }
         }
     }
+    let tp = r.throughput();
+    let f = |x: Option<f64>| x.map(|v| format!("{v:.6}")).unwrap_or_default();
+    v.extend([f(tp.eval_elts_per_s), f(tp.dec_elts_per_s), f(tp.eval_dec_elts_per_s)]);
     let s = &r.sizes;
     v.extend([
         s.sk_bytes.to_string(),
@@ -446,6 +533,7 @@ pub fn csv_record(r: &ConfigResult) -> Vec<String> {
             w.max_pad.to_string(),
             format!("{:.6}", w.mean_pad_over_t),
             format!("{:.3}", w.ns_per_step),
+            format!("{:.1}", w.steps_per_s()),
             w.aborts_e1.to_string(),
             w.aborts_e2.to_string(),
             w.aborts_e3.to_string(),
@@ -493,6 +581,18 @@ mod tests {
         assert_eq!(s.compressed_ct_serialized_bytes, 33);
         assert_eq!(s.compressed_ct_theoretical_bytes, 33);
         assert!((s.output_plaintext_bits - 2.0 * 3f64.log2()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn throughput_from_means() {
+        let mm = |ms| Some(MeanMedian { mean: ms, median: ms });
+        let rt = RuntimeReport { eval_total_ms: mm(500.0), dec_ms: mm(1500.0), ..Default::default() };
+        let tp = Throughput::compute(4, &rt);
+        assert_eq!(tp.eval_elts_per_s, Some(8.0));
+        assert_eq!(tp.dec_elts_per_s, Some(4.0 / 1.5));
+        assert_eq!(tp.eval_dec_elts_per_s, Some(2.0));
+        assert_eq!(Throughput::compute(4, &RuntimeReport::default()), Throughput::default());
+        assert_eq!(elts_per_s(2, 250.0), 8.0);
     }
 
     #[test]

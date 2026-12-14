@@ -18,7 +18,8 @@ use rand_chacha::ChaCha20Rng;
 use lpn_omr::alloc_stats::CountingAllocator;
 use lpn_omr::lhe::{self, AbortReason, CompressedCiphertext};
 use lpn_omr::metrics::{
-    self, ConfigResult, RuntimeReport, SizeReport, TrialSamples, WalkStatsReport, fmt_ms,
+    self, ConfigResult, RuntimeReport, SizeReport, TrialSamples, WalkStatsReport, elts_per_s,
+    fmt_ms, fmt_rate,
 };
 use lpn_omr::params::PRESET_NAMES;
 use lpn_omr::walk::batched::DEFAULT_BATCH_SIZE;
@@ -309,11 +310,13 @@ fn run_config<W: WalkBackend>(
             walk_time_ns += (shrink_e1 + shrink_walk + dec) * 1e6;
         }
         eprintln!(
-            "    trial {}/{}: ok  eval {}  dec {}  out {:?}",
+            "    trial {}/{}: ok  eval {} ({})  dec {} ({})  out {:?}",
             trial + 1,
             cli.trials,
             fmt_ms(eval_total),
+            fmt_rate(elts_per_s(p.t, eval_total), "elts"),
             fmt_ms(dec),
+            fmt_rate(elts_per_s(p.t, dec), "elts"),
             out
         );
         let _ = std::io::stderr().flush();
@@ -404,6 +407,8 @@ fn main() -> ExitCode {
     println!("{}", metrics::runtime_table(&results));
     println!("\nTable 2 — Size & memory (ek = 32 B PRF seed only: g is the fixed Ristretto basepoint, B and T derive from Params)");
     println!("{}", metrics::size_table(&results));
+    println!("\nThroughput — output Z_q elements (t slots per ciphertext) per second, from mean Eval/Dec times");
+    println!("{}", metrics::throughput_table(&results));
     if cli.walk_stats {
         println!("\nTable 3 — Walk statistics (completed trials; pads over Shrink + Unshrink walks)");
         println!("{}", metrics::walk_table(&results));
