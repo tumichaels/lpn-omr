@@ -148,3 +148,38 @@ block only.
    abort rate below `lambda^-c`. A wrong key never recovers the plaintext.
    The observed abort rate is about 7%, dominated by E2:
    `(1 - 1/T)^(lambda T) ~ e^-4` per walk, over `q` walks.
+
+## Multithreading (`src/parallel.rs`, PLAN_MT.md)
+
+`ExecutionMode` selects how `Enc` / `Eval` / `Dec` run; every mode produces
+bit-for-bit identical ciphertexts, outputs and `AbortReason`s.
+
+| mode     | parallelism |
+|----------|-------------|
+| `none`   | the single-threaded functions in `lhe.rs`, untouched |
+| `level1` | Rayon over the `tau` ciphertexts (`enc_batch`), `t+1` lincomb columns, `t` E1 slots and all `t*q` `(slot, mu)` walks of Shrink / Dec |
+| `level2` | as `level1` for Enc / lincomb / E1, but every forward walk is searched by **all** workers in `--chunk-size` chunks (`src/walk/parallel_batched.rs`), which removes geometric-tail stragglers. Batched backend only. |
+
+`enc_batch` derives ciphertext `k`'s RNG from `BLAKE3_keyed(master_seed, k)`,
+so all modes use the same randomness for a given `--seed` and trial.
+
+```sh
+cargo run --release -- --preset smoke --backend batched --parallel all --threads 1,2,4 --trials 2 --csv mt_smoke.csv
+cargo run --release -- --preset small --backend batched --parallel all --threads 1,4 --trials 2 --csv mt_small.csv
+```
+
+* `--parallel none|level1|level2|all` (default `none`); `none` runs once at 1 thread.
+* `--threads 1,2,4,8` (default: all logical cores); `--chunk-size` (default 8192).
+* Each run gets its own warmed-up pool, created before the peak-heap reset and
+  dropped afterwards.
+* The new CSV columns are `parallel_mode`, `threads`, `chunk_size`, `eval_speedup` and
+  `dec_speedup`. Speedups are measured against the `none` row of the same
+  `(params, backend)`, or else its first 1-thread row.
+
+`tests/multithread.rs` checks:
+* cross-mode equivalence over threads {1,2,4,8}, chunk sizes {1,7,64,1024,8192}
+  and batch sizes {1,7,128}, aborts included;
+* Level 2 hits at chunk boundaries, and an out-of-order multi-hit race;
+* double-abort parity;
+* `WalkStats` parity;
+* concurrent allocator accounting.

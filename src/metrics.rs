@@ -179,6 +179,16 @@ pub struct ConfigResult {
     pub workload: String,
     pub backend: String,
     pub batch_size: Option<usize>,
+    /// Execution mode: `none` | `level1` | `level2`.
+    pub parallel_mode: String,
+    /// Rayon worker count (1 for `none`).
+    pub threads: usize,
+    /// Level 2 chunk size (`None` for `none` / `level1`).
+    pub chunk_size: Option<u64>,
+    /// `baseline.eval_total_ms / eval_total_ms` (see [`compute_speedups`]).
+    pub eval_speedup: Option<f64>,
+    /// `baseline.dec_ms / dec_ms` (see [`compute_speedups`]).
+    pub dec_speedup: Option<f64>,
     pub trials: usize,
     pub completed_trials: usize,
     pub aborts: usize,
@@ -229,6 +239,41 @@ impl ConfigResult {
             Some(bs) => format!("{}({bs})", self.backend),
             None => self.backend.clone(),
         }
+    }
+
+    /// e.g. `none`, `level1 x4`, `level2 x4 c8192`.
+    pub fn mode_label(&self) -> String {
+        match (self.parallel_mode.as_str(), self.chunk_size) {
+            ("none", _) => "none".into(),
+            (m, Some(c)) => format!("{m} x{} c{c}", self.threads),
+            (m, None) => format!("{m} x{}", self.threads),
+        }
+    }
+}
+
+/// Fill `eval_speedup` / `dec_speedup` for every row.
+///
+/// Rows are grouped by `(params, workload, backend, batch_size)`. The
+/// reference is the group's `none` row (threads = 1) if present, else its
+/// first `threads = 1` row; groups without a 1-thread row get no speedups.
+pub fn compute_speedups(results: &mut [ConfigResult]) {
+    let key = |r: &ConfigResult| (r.params, r.workload.clone(), r.backend.clone(), r.batch_size);
+    let mean = |m: Option<MeanMedian>| m.map(|m| m.mean).filter(|&x| x > 0.0);
+    let baselines: Vec<Option<(Option<f64>, Option<f64>)>> = results
+        .iter()
+        .map(|r| {
+            let group = || results.iter().filter(|b| key(b) == key(r) && b.threads == 1);
+            group()
+                .find(|b| b.parallel_mode == "none")
+                .or_else(|| group().next())
+                .map(|b| (mean(b.runtime.eval_total_ms), mean(b.runtime.dec_ms)))
+        })
+        .collect();
+    for (r, base) in results.iter_mut().zip(baselines) {
+        let ratio = |b: Option<f64>, x: Option<f64>| b.zip(x).map(|(b, x)| b / x);
+        let (be, bd) = base.unwrap_or((None, None));
+        r.eval_speedup = ratio(be, mean(r.runtime.eval_total_ms));
+        r.dec_speedup = ratio(bd, mean(r.runtime.dec_ms));
     }
 }
 
@@ -302,7 +347,7 @@ fn right_align(t: &mut Table, from: usize) {
 /// Table 1 — runtime breakdown (mean, median beneath).
 pub fn runtime_table(results: &[ConfigResult]) -> Table {
     let mut t = new_table(vec![
-        "params", "backend", "done/aborts", "Gen", "Enc total", "Enc /ct", "Eval lincomb",
+        "params", "backend", "mode", "done/aborts", "Gen", "Enc total", "Enc /ct", "Eval lincomb",
         "Shrink E1", "Shrink walk", "Eval total", "Dec",
     ]);
     for r in results {
@@ -310,6 +355,7 @@ pub fn runtime_table(results: &[ConfigResult]) -> Table {
         t.add_row(vec![
             r.params.label(),
             r.backend_label(),
+            r.mode_label(),
             format!("{}/{}", r.completed_trials, r.aborts),
             fmt_mm(rt.gen_ms),
             fmt_mm(rt.enc_total_ms),
@@ -321,14 +367,14 @@ pub fn runtime_table(results: &[ConfigResult]) -> Table {
             fmt_mm(rt.dec_ms),
         ]);
     }
-    right_align(&mut t, 2);
+    right_align(&mut t, 3);
     t
 }
 
 /// Table 2 — sizes and per-configuration peak heap.
 pub fn size_table(results: &[ConfigResult]) -> Table {
     let mut t = new_table(vec![
-        "params", "backend", "sk", "ek", "fresh ct (theory)", "fresh ct x tau", "fresh ct (mem)",
+        "params", "backend", "mode", "sk", "ek", "fresh ct (theory)", "fresh ct x tau", "fresh ct (mem)",
         "cmp ct theory", "cmp ct ser.", "out pt bits", "rate", "peak heap", "peak Δ",
     ]);
     for r in results {
@@ -336,6 +382,7 @@ pub fn size_table(results: &[ConfigResult]) -> Table {
         t.add_row(vec![
             r.params.label(),
             r.backend_label(),
+            r.mode_label(),
             fmt_bytes(s.sk_bytes),
             fmt_bytes(s.ek_bytes),
             fmt_bytes(s.fresh_ct_theoretical_bytes),
@@ -352,20 +399,21 @@ pub fn size_table(results: &[ConfigResult]) -> Table {
             fmt_bytes(r.peak_heap_delta_bytes),
         ]);
     }
-    right_align(&mut t, 2);
+    right_align(&mut t, 3);
     t
 }
 
 /// Throughput summary: output Z_q elements per second (and PRF steps/s with `--walk-stats`).
 pub fn throughput_table(results: &[ConfigResult]) -> Table {
     let mut t = new_table(vec![
-        "params", "backend", "elts (t)", "Eval elts/s", "Dec elts/s", "Eval+Dec elts/s", "PRF steps/s",
+        "params", "backend", "mode", "elts (t)", "Eval elts/s", "Dec elts/s", "Eval+Dec elts/s", "PRF steps/s",
     ]);
     for r in results {
         let tp = r.throughput();
         t.add_row(vec![
             r.params.label(),
             r.backend_label(),
+            r.mode_label(),
             r.params.t.to_string(),
             fmt_opt_rate(tp.eval_elts_per_s, "elts"),
             fmt_opt_rate(tp.dec_elts_per_s, "elts"),
@@ -373,14 +421,14 @@ pub fn throughput_table(results: &[ConfigResult]) -> Table {
             fmt_opt_rate(r.walk.as_ref().map(|w| w.steps_per_s()), "steps"),
         ]);
     }
-    right_align(&mut t, 2);
+    right_align(&mut t, 3);
     t
 }
 
 /// Table 3 — walk statistics (only with `--walk-stats`).
 pub fn walk_table(results: &[ConfigResult]) -> Table {
     let mut t = new_table(vec![
-        "params", "backend", "PRF evals", "evals/trial", "mean pad", "max pad", "T",
+        "params", "backend", "mode", "PRF evals", "evals/trial", "mean pad", "max pad", "T",
         "mean pad / T", "ns/step", "steps/s", "E1", "E2", "E3",
     ]);
     for r in results {
@@ -388,6 +436,7 @@ pub fn walk_table(results: &[ConfigResult]) -> Table {
             t.add_row(vec![
                 r.params.label(),
                 r.backend_label(),
+                r.mode_label(),
                 w.total_prf_evals.to_string(),
                 format!("{:.0}", w.prf_evals_per_trial),
                 format!("{:.1}", w.mean_pad),
@@ -402,8 +451,37 @@ pub fn walk_table(results: &[ConfigResult]) -> Table {
             ]);
         }
     }
-    right_align(&mut t, 2);
+    right_align(&mut t, 3);
     t
+}
+
+/// Multithreading scaling: mean Eval / Dec and speedups vs the 1-thread baseline.
+pub fn scaling_table(results: &[ConfigResult]) -> Table {
+    let mut t = new_table(vec![
+        "params", "backend", "mode", "threads", "chunk", "Eval total", "Dec", "Eval speedup", "Dec speedup",
+    ]);
+    let mean = |m: Option<MeanMedian>| m.map(|m| fmt_ms(m.mean)).unwrap_or_else(|| "—".into());
+    let x = |v: Option<f64>| v.map(fmt_speedup).unwrap_or_else(|| "-".into());
+    for r in results {
+        t.add_row(vec![
+            r.params.label(),
+            r.backend_label(),
+            r.parallel_mode.clone(),
+            r.threads.to_string(),
+            r.chunk_size.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
+            mean(r.runtime.eval_total_ms),
+            mean(r.runtime.dec_ms),
+            x(r.eval_speedup),
+            x(r.dec_speedup),
+        ]);
+    }
+    right_align(&mut t, 3);
+    t
+}
+
+/// e.g. `3.42x`.
+pub fn fmt_speedup(x: f64) -> String {
+    format!("{x:.2}x")
 }
 
 // ---------------------------------------------------------------------------
@@ -439,7 +517,7 @@ const WALK_COLS: [&str; 11] = [
 pub fn csv_header() -> Vec<String> {
     let mut h: Vec<String> = [
         "lambda", "c", "q", "tau", "t", "B", "T", "lambda_T", "max_dec_steps", "workload",
-        "backend", "batch_size", "trials", "completed_trials", "aborts",
+        "backend", "batch_size", "parallel_mode", "threads", "chunk_size", "trials", "completed_trials", "aborts",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -449,7 +527,7 @@ pub fn csv_header() -> Vec<String> {
         h.push(format!("{c}_median"));
     }
     h.extend(
-        ["eval_elts_per_s", "dec_elts_per_s", "eval_dec_elts_per_s"]
+        ["eval_elts_per_s", "dec_elts_per_s", "eval_dec_elts_per_s", "eval_speedup", "dec_speedup"]
             .iter()
             .map(|s| s.to_string()),
     );
@@ -491,6 +569,9 @@ pub fn csv_record(r: &ConfigResult) -> Vec<String> {
         r.workload.clone(),
         r.backend.clone(),
         r.batch_size.map(|b| b.to_string()).unwrap_or_default(),
+        r.parallel_mode.clone(),
+        r.threads.to_string(),
+        r.chunk_size.map(|c| c.to_string()).unwrap_or_default(),
         r.trials.to_string(),
         r.completed_trials.to_string(),
         r.aborts.to_string(),
@@ -510,6 +591,7 @@ pub fn csv_record(r: &ConfigResult) -> Vec<String> {
     let tp = r.throughput();
     let f = |x: Option<f64>| x.map(|v| format!("{v:.6}")).unwrap_or_default();
     v.extend([f(tp.eval_elts_per_s), f(tp.dec_elts_per_s), f(tp.eval_dec_elts_per_s)]);
+    v.extend([f(r.eval_speedup), f(r.dec_speedup)]);
     let s = &r.sizes;
     v.extend([
         s.sk_bytes.to_string(),
@@ -603,6 +685,11 @@ mod tests {
             workload: "random".into(),
             backend: "naive".into(),
             batch_size: None,
+            parallel_mode: "none".into(),
+            threads: 1,
+            chunk_size: None,
+            eval_speedup: None,
+            dec_speedup: None,
             trials: 1,
             completed_trials: 1,
             aborts: 0,
@@ -618,5 +705,45 @@ mod tests {
             ..r
         };
         assert_eq!(csv_header().len(), csv_record(&r).len());
+    }
+
+    #[test]
+    fn speedups_use_one_thread_baseline() {
+        let p = Params::preset("smoke").unwrap();
+        let mm = |ms| Some(MeanMedian { mean: ms, median: ms });
+        let row = |mode: &str, threads: usize, eval: f64, dec: f64| ConfigResult {
+            params: p,
+            workload: "random".into(),
+            backend: "batched".into(),
+            batch_size: Some(128),
+            parallel_mode: mode.into(),
+            threads,
+            chunk_size: (mode == "level2").then_some(8192),
+            eval_speedup: None,
+            dec_speedup: None,
+            trials: 1,
+            completed_trials: 1,
+            aborts: 0,
+            runtime: RuntimeReport { eval_total_ms: mm(eval), dec_ms: mm(dec), ..Default::default() },
+            sizes: SizeReport::compute(&p),
+            peak_heap_bytes: 0,
+            peak_heap_delta_bytes: 0,
+            walk: None,
+        };
+        // `none` is preferred over an earlier 1-thread level1 row.
+        let mut rs = vec![row("level1", 1, 90.0, 90.0), row("none", 1, 100.0, 200.0), row("level2", 4, 25.0, 40.0)];
+        compute_speedups(&mut rs);
+        assert_eq!(rs[1].eval_speedup, Some(1.0));
+        assert_eq!((rs[2].eval_speedup, rs[2].dec_speedup), (Some(4.0), Some(5.0)));
+        // No `none`: first 1-thread row; no 1-thread row: no speedups.
+        let mut rs = vec![row("level1", 4, 50.0, 50.0), row("level1", 1, 100.0, 100.0)];
+        compute_speedups(&mut rs);
+        assert_eq!(rs[0].eval_speedup, Some(2.0));
+        let mut rs = vec![row("level1", 4, 50.0, 50.0)];
+        compute_speedups(&mut rs);
+        assert_eq!(rs[0].eval_speedup, None);
+        assert_eq!(fmt_speedup(3.4199), "3.42x");
+        assert_eq!(rs[0].mode_label(), "level1 x4");
+        assert_eq!(csv_record(&rs[0]).len(), csv_header().len());
     }
 }

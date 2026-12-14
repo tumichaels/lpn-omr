@@ -1,7 +1,9 @@
-//! Single-threaded benchmark CLI for Construction C.3.
+//! Benchmark CLI for Construction C.3 (single-threaded baseline plus the
+//! Rayon `level1` / `level2` execution modes of PLAN_MT.md).
 //!
 //! ```text
 //! cargo run --release -- --preset smoke --backend both --trials 3 --csv smoke.csv
+//! cargo run --release -- --preset small --parallel all --threads 1,4 --trials 2 --csv mt_small.csv
 //! cargo run --release -- --lambda 128 --c 1 --q 3,5 --tau 2,5 --t 2,4
 //! cargo run --release -- --workload manual --backend batched --trials 1
 //! ```
@@ -21,8 +23,10 @@ use lpn_omr::metrics::{
     self, ConfigResult, RuntimeReport, SizeReport, TrialSamples, WalkStatsReport, elts_per_s,
     fmt_ms, fmt_rate,
 };
+use lpn_omr::parallel::{self, ExecutionMode};
 use lpn_omr::params::PRESET_NAMES;
 use lpn_omr::walk::batched::DEFAULT_BATCH_SIZE;
+use lpn_omr::walk::parallel_batched::DEFAULT_CHUNK_SIZE;
 use lpn_omr::{AffineFunction, BatchedWalkBackend, NaiveWalkBackend, Params, WalkBackend, WalkStats};
 
 #[global_allocator]
@@ -71,6 +75,22 @@ enum BackendChoice {
     Naive,
     Batched,
     Both,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum ParallelChoice {
+    None,
+    Level1,
+    Level2,
+    All,
+}
+
+/// One execution mode of a sweep, before its pool is built.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ModeKind {
+    None,
+    Level1,
+    Level2,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -124,6 +144,17 @@ struct Cli {
     /// Run the naive backend even when 2 t q T > 1e7 steps.
     #[arg(long)]
     allow_slow_naive: bool,
+    /// Execution mode(s): none (single-threaded), level1 (cross-walk),
+    /// level2 (intra-walk chunks) or all.
+    #[arg(long, value_enum, default_value_t = ParallelChoice::None)]
+    parallel: ParallelChoice,
+    /// Thread counts for level1 / level2 (comma-separated; default: all
+    /// logical cores). `none` always runs once, at 1 thread.
+    #[arg(long, value_delimiter = ',')]
+    threads: Vec<usize>,
+    /// Steps per claimed chunk in level2.
+    #[arg(long, default_value_t = DEFAULT_CHUNK_SIZE)]
+    chunk_size: u64,
     /// Write aggregate rows to this CSV file.
     #[arg(long)]
     csv: Option<PathBuf>,
@@ -192,6 +223,56 @@ fn build_configs(cli: &Cli) -> Result<(Vec<Params>, Workload), String> {
     Ok((configs, Workload::Random))
 }
 
+/// `(mode, threads)` runs in order. `none` runs exactly once at 1 thread,
+/// never repeated across the `--threads` sweep.
+fn mode_plan(cli: &Cli) -> Vec<(ModeKind, usize)> {
+    let threads = if cli.threads.is_empty() {
+        vec![std::thread::available_parallelism().map_or(1, |n| n.get())]
+    } else {
+        let mut v = Vec::new();
+        for &n in &cli.threads {
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+        v
+    };
+    let kinds: &[ModeKind] = match cli.parallel {
+        ParallelChoice::None => &[ModeKind::None],
+        ParallelChoice::Level1 => &[ModeKind::Level1],
+        ParallelChoice::Level2 => &[ModeKind::Level2],
+        ParallelChoice::All => &[ModeKind::None, ModeKind::Level1, ModeKind::Level2],
+    };
+    let mut plan = Vec::new();
+    for &k in kinds {
+        if k == ModeKind::None {
+            plan.push((k, 1));
+        } else {
+            plan.extend(threads.iter().map(|&n| (k, n)));
+        }
+    }
+    plan
+}
+
+/// Build (and warm up) a dedicated pool for one run, so pool allocations sit
+/// before the run's `reset_peak`; the pool is dropped before the next one.
+fn with_mode(kind: ModeKind, threads: usize, chunk_size: u64, f: impl FnOnce(&ExecutionMode<'_>)) {
+    if kind == ModeKind::None {
+        return f(&ExecutionMode::None);
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("build Rayon thread pool");
+    pool.broadcast(|_| {});
+    let exec = match kind {
+        ModeKind::Level1 => ExecutionMode::Level1 { pool: &pool },
+        _ => ExecutionMode::Level2 { pool: &pool, chunk_size },
+    };
+    f(&exec);
+    drop(pool);
+}
+
 fn trial_seed(master: u64, cfg_idx: usize, trial: usize) -> u64 {
     master
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -210,13 +291,18 @@ fn run_config<W: WalkBackend>(
     workload: &Workload,
     walk: &W,
     batch_size: Option<usize>,
+    exec: &ExecutionMode<'_>,
     cli: &Cli,
 ) -> ConfigResult {
     let label = match batch_size {
         Some(bs) => format!("{}({bs})", walk.name()),
         None => walk.name().to_string(),
     };
-    eprintln!("[cfg {}/{}] {} | {label} | expected walk steps 2tqT = {:.3e}", cfg_idx + 1, n_cfg, p.label(), p.expected_walk_steps() as f64);
+    let mode = match exec.chunk_size() {
+        Some(c) => format!("{} x{} chunk {c}", exec.name(), exec.threads()),
+        None => format!("{} x{}", exec.name(), exec.threads()),
+    };
+    eprintln!("[cfg {}/{}] {} | {label} | {mode} | expected walk steps 2tqT = {:.3e}", cfg_idx + 1, n_cfg, p.label(), p.expected_walk_steps() as f64);
 
     let sizes = SizeReport::compute(p);
     // Resettable per-(config, backend) peak heap.
@@ -244,8 +330,10 @@ fn run_config<W: WalkBackend>(
         let (sk, ek) = lhe::keygen(p, &mut rng);
         samples.gen_ms.push(ms(t0.elapsed()));
 
+        // Same master seed in every mode -> identical ciphertexts and walks.
+        let master_seed: [u8; 32] = rng.r#gen();
         let t0 = Instant::now();
-        let cts: Vec<_> = inputs.iter().map(|x| lhe::encrypt(&sk, x, &mut rng)).collect();
+        let cts = parallel::enc_batch(&sk, &inputs, master_seed, exec);
         let enc = ms(t0.elapsed());
         samples.enc_total_ms.push(enc);
         samples.enc_per_ct_ms.push(enc / p.tau as f64);
@@ -256,11 +344,11 @@ fn run_config<W: WalkBackend>(
 
         let t_eval = Instant::now();
         let t0 = Instant::now();
-        let pts = lhe::eval_lincomb(&ek, &functions, &cts);
+        let pts = parallel::eval_lincomb_mode(&ek, &functions, &cts, exec);
         let lincomb = ms(t0.elapsed());
 
         let t0 = Instant::now();
-        let r1 = lhe::shrink_check_e1(&ek, &pts, &prf_ek, walk, st.as_deref_mut());
+        let r1 = parallel::shrink_check_e1_mode(&ek, &pts, &prf_ek, walk, exec, st.as_deref_mut());
         let shrink_e1 = ms(t0.elapsed());
         let abort = |reason: AbortReason, e1: &mut usize, e2: &mut usize, e3: &mut usize| {
             match reason {
@@ -276,7 +364,7 @@ fn run_config<W: WalkBackend>(
         }
 
         let t0 = Instant::now();
-        let r2 = lhe::shrink_walk(&ek, &pts, &prf_ek, walk, st.as_deref_mut());
+        let r2 = parallel::shrink_walk_mode(&ek, &pts, &prf_ek, walk, exec, st.as_deref_mut());
         let shrink_walk = ms(t0.elapsed());
         let eval_total = ms(t_eval.elapsed());
         let ct = match r2 {
@@ -294,7 +382,7 @@ fn run_config<W: WalkBackend>(
 
         let prf_sk = sk.prf();
         let t0 = Instant::now();
-        let out = lhe::decrypt_with_stats(&sk, &ct, &prf_sk, walk, st);
+        let out = parallel::decrypt_mode(&sk, &ct, &prf_sk, walk, exec, st);
         let dec = ms(t0.elapsed());
         let out = out.unwrap_or_else(|e| panic!("Dec failed on a non-bot ciphertext: {e}"));
         assert_eq!(out, expected, "Dec(Eval(Enc(x))) != f(x) for {} trial {trial}", p.label());
@@ -342,6 +430,11 @@ fn run_config<W: WalkBackend>(
         workload: workload.name().to_string(),
         backend: walk.name().to_string(),
         batch_size,
+        parallel_mode: exec.name().to_string(),
+        threads: exec.threads(),
+        chunk_size: exec.chunk_size(),
+        eval_speedup: None,
+        dec_speedup: None,
         trials: cli.trials,
         completed_trials: completed,
         aborts,
@@ -370,6 +463,15 @@ fn main() -> ExitCode {
         eprintln!("error: --trials must be >= 1");
         return ExitCode::FAILURE;
     }
+    if cli.chunk_size == 0 {
+        eprintln!("error: --chunk-size must be >= 1");
+        return ExitCode::FAILURE;
+    }
+    if cli.threads.contains(&0) {
+        eprintln!("error: every --threads value must be >= 1");
+        return ExitCode::FAILURE;
+    }
+    let modes = mode_plan(&cli);
 
     let (configs, workload) = match build_configs(&cli) {
         Ok(c) => c,
@@ -381,11 +483,20 @@ fn main() -> ExitCode {
 
     let naive = NaiveWalkBackend::new();
     let batched = BatchedWalkBackend::new(cli.batch_size);
+    let run_naive = matches!(cli.backend, BackendChoice::Naive | BackendChoice::Both);
+    let run_batched = matches!(cli.backend, BackendChoice::Batched | BackendChoice::Both);
+    let naive_modes: Vec<(ModeKind, usize)> = modes.iter().copied().filter(|(k, _)| *k != ModeKind::Level2).collect();
+    if run_naive && naive_modes.len() < modes.len() {
+        eprintln!("WARNING: level2 requires the batched backend; skipping level2 x naive");
+        if !run_batched && naive_modes.is_empty() {
+            eprintln!("error: nothing to run (level2 with --backend naive only)");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let mut results = Vec::new();
     let n_cfg = configs.len();
     for (i, p) in configs.iter().enumerate() {
-        let run_naive = matches!(cli.backend, BackendChoice::Naive | BackendChoice::Both);
-        let run_batched = matches!(cli.backend, BackendChoice::Batched | BackendChoice::Both);
         if run_naive {
             let steps = p.expected_walk_steps();
             if steps > NAIVE_STEP_LIMIT && !cli.allow_slow_naive {
@@ -395,13 +506,22 @@ fn main() -> ExitCode {
                     steps as f64
                 );
             } else {
-                results.push(run_config(i, n_cfg, p, &workload, &naive, None, &cli));
+                for &(kind, threads) in &naive_modes {
+                    with_mode(kind, threads, cli.chunk_size, |exec| {
+                        results.push(run_config(i, n_cfg, p, &workload, &naive, None, exec, &cli));
+                    });
+                }
             }
         }
         if run_batched {
-            results.push(run_config(i, n_cfg, p, &workload, &batched, Some(cli.batch_size), &cli));
+            for &(kind, threads) in &modes {
+                with_mode(kind, threads, cli.chunk_size, |exec| {
+                    results.push(run_config(i, n_cfg, p, &workload, &batched, Some(cli.batch_size), exec, &cli));
+                });
+            }
         }
     }
+    metrics::compute_speedups(&mut results);
 
     println!("\nTable 1 — Runtime breakdown (mean, median below; eval/dec over completed trials only)");
     println!("{}", metrics::runtime_table(&results));
@@ -409,6 +529,10 @@ fn main() -> ExitCode {
     println!("{}", metrics::size_table(&results));
     println!("\nThroughput — output Z_q elements (t slots per ciphertext) per second, from mean Eval/Dec times");
     println!("{}", metrics::throughput_table(&results));
+    if modes.iter().any(|(k, _)| *k != ModeKind::None) {
+        println!("\nScaling — mean Eval / Dec vs the 1-thread baseline of each (params, backend)");
+        println!("{}", metrics::scaling_table(&results));
+    }
     if cli.walk_stats {
         println!("\nTable 3 — Walk statistics (completed trials; pads over Shrink + Unshrink walks)");
         println!("{}", metrics::walk_table(&results));
@@ -416,7 +540,7 @@ fn main() -> ExitCode {
 
     // Naive vs batched speedups when both ran on the same configuration.
     for p in &configs {
-        let find = |name: &str| results.iter().find(|r| r.params == *p && r.backend == name);
+        let find = |name: &str| results.iter().find(|r| r.params == *p && r.backend == name && r.parallel_mode == "none");
         if let (Some(n), Some(b)) = (find("naive"), find("batched")) {
             let ratio = |a: Option<metrics::MeanMedian>, b: Option<metrics::MeanMedian>| match (a, b) {
                 (Some(a), Some(b)) if b.mean > 0.0 => format!("{:.2}x", a.mean / b.mean),
