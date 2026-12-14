@@ -109,7 +109,7 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_BATCH_SIZE)]
     batch_size: usize,
     /// Trials per (config, backend).
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 5)]
     trials: usize,
     /// Master RNG seed (each trial derives its own deterministic seed).
     #[arg(long, default_value_t = 1)]

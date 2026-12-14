@@ -77,7 +77,7 @@ cargo run --release -- --workload manual --backend batched --trials 1
 | `--lambda/--c/--q/--tau/--t` | — | comma-separated sweep lists |
 | `--backend` | `batched` | `naive`, `batched` or `both` |
 | `--batch-size` | `128` | batch size of the batched backend |
-| `--trials` | `3` | trials per (config, backend) |
+| `--trials` | `5` | trials per (config, backend) |
 | `--seed` | `1` | master seed; trial `i` of config `k` uses the same seed for every backend |
 | `--workload` | `random` | `random` or `manual` |
 | `--walk-stats` | off | PRF steps, pads, ns/step, E1/E2/E3 split (Table 3) |
