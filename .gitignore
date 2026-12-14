@@ -7,3 +7,6 @@ pir
 
 # Benchmark outputs
 *.csv
+
+# Benchmark run directories (--out-dir)
+/runs/
