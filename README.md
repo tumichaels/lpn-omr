@@ -146,6 +146,9 @@ exist yet, or must be empty, and this is checked before the benchmark starts.
 cargo run --release -- --preset small --parallel all --threads 1,4 --trials 2 --out-dir runs/mt_small
 ```
 
+`/runs/` is git-ignored, as are `*.csv` files written with `--csv`. Keep run directories under
+`runs/` so they stay out of commits. A directory written anywhere else is not ignored.
+
 ## Verification suite (`tests/correctness.rs`)
 
 1. **White-box invariants:** fresh-ciphertext layout, Eqs. (16)–(17) for `h_0`,
