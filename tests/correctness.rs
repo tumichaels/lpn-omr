@@ -226,7 +226,8 @@ fn l1_equation_20_pad_shift() {
 // ---------------------------------------------------------------------------
 
 /// Unoptimised reference: naive scalar loops, no MSM, no basepoint tables,
-/// no batching, no bit-packing.
+/// no batching, no bit-packing. Index loops deliberately mirror the paper.
+#[allow(clippy::needless_range_loop, clippy::assign_op_pattern, clippy::type_complexity)]
 mod reference {
     use super::*;
 
@@ -318,10 +319,13 @@ mod reference {
     }
 }
 
+/// (params, key seed, function rows, inputs)
+type FixedVector = (Params, u64, Vec<Vec<u64>>, Vec<Vec<u64>>);
+
 #[test]
 fn l2_reference_oracle_matches_library() {
-    // Fixed deterministic vectors: (params, key seed, functions, inputs).
-    let vectors: Vec<(Params, u64, Vec<Vec<u64>>, Vec<Vec<u64>>)> = vec![
+    // Fixed deterministic vectors.
+    let vectors: Vec<FixedVector> = vec![
         (Params::preset("smoke").unwrap(), 11, vec![vec![1, 2, 0], vec![2, 1, 1]], vec![vec![0, 2], vec![1, 1]]),
         (Params::preset("smoke").unwrap(), 12, vec![vec![0, 1, 1], vec![2, 2, 2]], vec![vec![2, 2], vec![2, 0]]),
         (Params::new(4, 1, 3, 1, 1).unwrap(), 13, vec![vec![1, 2]], vec![vec![2]]),
