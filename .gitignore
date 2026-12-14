@@ -1,1 +1,9 @@
 pir
+
+
+# Added by cargo
+
+/target
+
+# Benchmark outputs
+*.csv

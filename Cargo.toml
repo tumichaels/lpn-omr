@@ -1,0 +1,17 @@
+[package]
+name = "lpn-omr"
+version = "0.1.0"
+edition = "2024"
+default-run = "bench"
+
+[dependencies]
+curve25519-dalek = { version = "4", features = ["alloc", "rand_core", "precomputed-tables"] }
+blake3 = "1"
+rand = "0.8"
+rand_chacha = "0.3"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+comfy-table = "7"
+
+[net]
+offline = true
